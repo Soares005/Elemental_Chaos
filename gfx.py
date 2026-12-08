@@ -12,24 +12,47 @@ _circle_cache = {}
 
 
 def clamp_color(color):
-    return tuple(max(0, min(255, int(c))) for c in tuple(color)[:3])
+    r, g, b = color[0], color[1], color[2]
+    return (0 if r < 0 else 255 if r > 255 else int(r),
+            0 if g < 0 else 255 if g > 255 else int(g),
+            0 if b < 0 else 255 if b > 255 else int(b))
 
 
 def scale_color(color, factor):
-    return clamp_color([c * factor for c in color[:3]])
+    r, g, b = color[0] * factor, color[1] * factor, color[2] * factor
+    return (0 if r < 0 else 255 if r > 255 else int(r),
+            0 if g < 0 else 255 if g > 255 else int(g),
+            0 if b < 0 else 255 if b > 255 else int(b))
 
 
 def lerp_color(a, b, t):
-    t = max(0.0, min(1.0, t))
-    return clamp_color([a[i] + (b[i] - a[i]) * t for i in range(3)])
+    t = 0.0 if t < 0 else 1.0 if t > 1 else t
+    return clamp_color((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t))
+
+
+def _glow_radius(radius):
+    """Round radii to a few buckets so the cache stays small (a glow does not need pixel accuracy)."""
+    r = int(radius)
+    if r <= 24:
+        return max(2, r // 2 * 2)
+    if r <= 64:
+        return r // 6 * 6
+    if r <= 160:
+        return r // 16 * 16
+    return r // 32 * 32
 
 
 def glow(radius, color):
-    """A soft radial gradient, meant to be blitted with BLEND_RGB_ADD."""
-    radius = max(2, int(radius) // 2 * 2)
-    key = (radius, tuple(color[:3]))
+    """A soft radial gradient, meant to be blitted with BLEND_RGB_ADD.
+
+    Radius and colour are quantised: glows are drawn thousands of times per second with
+    continuously changing colours (fades, pulses), and without this the cache never hits.
+    """
+    radius = _glow_radius(radius)
+    key = (radius, (int(color[0]) + 8) // 16, (int(color[1]) + 8) // 16, (int(color[2]) + 8) // 16)
     surface = _glow_cache.get(key)
     if surface is None:
+        tint = (min(255, key[1] * 16), min(255, key[2] * 16), min(255, key[3] * 16))
         size = radius * 2
         surface = pygame.Surface((size, size))
         surface.fill((0, 0, 0))
@@ -37,11 +60,11 @@ def glow(radius, color):
         for i in range(steps, 0, -1):
             t = i / steps
             strength = (1 - t) ** 1.8
-            pygame.draw.circle(surface, scale_color(color, strength * 0.9), (radius, radius),
+            pygame.draw.circle(surface, scale_color(tint, strength * 0.9), (radius, radius),
                                max(1, int(radius * t)))
-        _glow_cache[key] = surface
-        if len(_glow_cache) > 600:
+        if len(_glow_cache) > 1500:
             _glow_cache.clear()
+        _glow_cache[key] = surface
     return surface
 
 
