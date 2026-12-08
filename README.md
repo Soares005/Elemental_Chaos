@@ -10,6 +10,17 @@ Sobrevive a vagas de inimigos cada vez mais fortes. Os ataques são automáticos
 
 ---
 
+## Capturas de ecrã
+
+<p align="center">
+  <img src="docs/screenshots/main-menu.png" width="49%" alt="Menu principal de Elemental Chaos">
+  <img src="docs/screenshots/element-selection.png" width="49%" alt="Ecrã de seleção do elemento inicial">
+</p>
+<p align="center">
+  <img src="docs/screenshots/gameplay-mirewood-swamp.png" width="49%" alt="Partida no bioma Mirewood Swamp">
+  <img src="docs/screenshots/gameplay-ember-wastes.png" width="49%" alt="Partida no bioma Ember Wastes">
+</p>
+
 ## 1. Apresentação
 
 | Item | Detalhe |
@@ -31,7 +42,7 @@ Sobrevive a vagas de inimigos cada vez mais fortes. Os ataques são automáticos
 - Arena com cinco biomas, rochas como cobertura e terrenos perigosos (lava, pântano, geada)
 - Pontos de interesse: santuários com bênçãos temporárias e baús guardados
 - Gravação de progresso em ficheiro JSON (Codex, Hall of Fame, definições)
-- Som e gráficos 100% gerados por código (sem ficheiros de áudio ou imagem externos)
+- Som e gráficos do jogo gerados por código; as capturas de ecrã estão incluídas neste README
 
 ### Principais mecânicas
 
@@ -50,7 +61,7 @@ Sobrevive a vagas de inimigos cada vez mais fortes. Os ataques são automáticos
 - **Biblioteca externa**: `pygame-ce>=2.4` (versão mantida pela comunidade do pygame; ainda se importa como `import pygame`)
 - Em Python ≤ 3.12 também funciona com o pygame clássico (`pip install pygame`), mas não instale as duas versões ao mesmo tempo
 
-Tudo o resto (gráficos, sons, partículas, interface) é gerado por código — não são necessários ficheiros de assets externos.
+Os gráficos, sons, partículas e a interface do jogo são gerados por código — não são necessários ficheiros de assets externos para executar o jogo. As imagens acima são apenas capturas de ecrã.
 
 ---
 
