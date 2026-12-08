@@ -319,3 +319,91 @@ class ThunderCloud(AreaEffect):
         world.events.push("lightning", point, color=(220, 230, 255),
                           points=[sky, tuple(point)], value=3, big=True)
         world.events.push("explosion", point, color=ELEMENT_COLORS[LIGHTNING], value=48)
+
+
+class EnemyHazard(AreaEffect):
+    """A danger zone created by enemies and bosses. It never hurts other enemies.
+
+    First it only warns (a shape that fills up during `delay` seconds), then it
+    bursts once (`damage`) if the player is still inside. If `linger` > 0 it stays
+    on the ground afterwards as a damaging patch (`patch_damage` per tick).
+    `owner` is optional: if the owner dies before the burst, the hazard is cancelled
+    (kill the bomber before it explodes!). `on_burst` is called once at the burst.
+    """
+    kind = "danger"
+    layer = "under"
+
+    def __init__(self, pos, radius, delay, damage, color=(255, 80, 80), style="blast",
+                 linger=0.0, patch_damage=0.0, slow=0.0, owner=None, on_burst=None):
+        super().__init__(pos, radius, delay + 0.3 + linger, damage, "enemy", tick_interval=0.45)
+        self._delay = float(delay)
+        self._linger = float(linger)
+        self._patch_damage = float(patch_damage)
+        self._slow = float(slow)
+        self._color = color
+        self._style = style
+        self._owner = owner
+        self._on_burst = on_burst
+        self._burst = self._delay <= 0
+        self._burst_age = 0.0
+
+    @property
+    def color(self):
+        return self._color
+
+    @property
+    def style(self):
+        return self._style
+
+    @property
+    def delay(self):
+        return self._delay
+
+    @property
+    def warn_ratio(self):
+        """0..1 while warning, 1 afterwards."""
+        if self._delay <= 0:
+            return 1.0
+        return min(1.0, self._age / self._delay)
+
+    @property
+    def burst(self):
+        return self._burst
+
+    @property
+    def burst_age(self):
+        return self._burst_age
+
+    @property
+    def lingering(self):
+        return self._linger > 0 and self._burst
+
+    def _player_inside(self, world):
+        player = world.player
+        reach = self._radius + player.radius * 0.5
+        return (player.pos - self._pos).length_squared() < reach * reach
+
+    def update(self, dt, world):
+        if self._owner is not None and not self._burst and not self._owner.alive:
+            self._alive = False                       # cancelled: the owner was killed
+            return
+        super().update(dt, world)
+        if self._burst:
+            self._burst_age += dt
+        if not self._burst and self._age >= self._delay:
+            self._burst = True
+            if self._damage > 0 and self._player_inside(world):
+                world.hurt_player(self._damage, self._pos)
+            if self._delay > 0:
+                world.events.push("explosion", self._pos, color=self._color, value=self._radius)
+            if self._on_burst is not None:
+                self._on_burst(world)
+
+    def on_tick(self, world):
+        if not self._burst or self._linger <= 0:
+            return
+        if self._player_inside(world):
+            if self._patch_damage > 0:
+                world.hurt_player(self._patch_damage, self._pos)
+            if self._slow > 0:
+                world.player.apply_slow(0.7, self._slow)

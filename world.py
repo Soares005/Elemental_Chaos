@@ -10,6 +10,9 @@ import random
 from pygame.math import Vector2
 
 from settings import ARENA_SIZE, ELEMENT_COLORS, LIGHTNING, MAX_GEMS
+from arena import Arena, LAVA_DPS
+from poi import create_shrines, Chest
+from status import Burning, Wet, Slowed
 from events import EventQueue
 from spatial import SpatialGrid
 from player import Player
@@ -21,12 +24,22 @@ from fusions import eligible_recipes
 
 RELOCATE_DISTANCE = 1500
 SEPARATION_CELL = 48
+COMBO_WINDOW = 3.0
+STREAKS = (10, 25, 50, 100, 200, 400)
 
 
 class World:
     def __init__(self, starting_element, known_fusions=(), known_reactions=(), seed=None):
         self._rng = random.Random(seed)
+        self._arena = Arena(self._rng.randrange(1 << 30))
         self._player = Player((ARENA_SIZE / 2, ARENA_SIZE / 2), starting_element)
+        self._pois = create_shrines(self._arena, self._rng)
+        self._next_chest = 80.0
+        self._terrain_timer = 0.0
+        self._lava_fx = 0.0
+        self._combo = 0
+        self._best_combo = 0
+        self._combo_timer = 0.0
         self._enemies = []
         self._spawn_queue = []
         self._projectiles = []
@@ -42,7 +55,7 @@ class World:
         self._bosses_defeated = 0
         self._bosses = []
         self._pending_levels = 0
-        self._pending_rewards = 0
+        self._reward_ranks = []
         self._game_over = False
         # discovery tracking (persisted by the SaveManager through the game states)
         self._known_fusions = set(known_fusions)
@@ -88,6 +101,22 @@ class World:
         return tuple(self._pickups)
 
     @property
+    def arena(self):
+        return self._arena
+
+    @property
+    def pois(self):
+        return tuple(self._pois)
+
+    @property
+    def combo(self):
+        return self._combo
+
+    @property
+    def combo_ratio(self):
+        return max(0.0, self._combo_timer / COMBO_WINDOW) if self._combo else 0.0
+
+    @property
     def time(self):
         return self._time
 
@@ -110,7 +139,12 @@ class World:
 
     @property
     def pending_rewards(self):
-        return self._pending_rewards
+        return len(self._reward_ranks)
+
+    @property
+    def next_reward_rank(self):
+        """Minimum rarity rank of the next reward choice (Epic for bosses, Rare for chests)."""
+        return self._reward_ranks[0] if self._reward_ranks else 2
 
     @property
     def game_over(self):
@@ -128,6 +162,13 @@ class World:
         self._time += dt
         player = self._player
         player.move(move_direction, dt)
+        self._collide_player()
+        self._update_terrain(dt)
+        self._update_pois(dt)
+        if self._combo:
+            self._combo_timer -= dt
+            if self._combo_timer <= 0:
+                self._combo = 0
 
         self._director.update(dt, self)
         self._flush_spawns()
@@ -136,6 +177,7 @@ class World:
         for enemy in self._enemies:
             enemy.update(dt, self)
         self._separate_enemies()
+        self._collide_enemies()
         self._relocate_stragglers()
         self._grid.rebuild(self._enemies)
 
@@ -152,6 +194,79 @@ class World:
         if not player.alive:
             self._game_over = True
             self._events.push("player_death", player.pos, color=(255, 255, 255), big=True)
+
+    # ------------------------------------------------------------------
+    # Map: rocks, terrain, shrines and chests
+    # ------------------------------------------------------------------
+    def _collide_player(self):
+        player = self._player
+        pos = player.pos
+        x, y = pos.x, pos.y
+        for _ in range(2):
+            x, y, touched = self._arena.resolve(x, y, player.radius)
+            if not touched:
+                break
+        if abs(x - pos.x) > 0.01 or abs(y - pos.y) > 0.01:
+            player.push_out((x, y))
+
+    def _collide_enemies(self):
+        resolve = self._arena.resolve
+        for enemy in self._enemies:
+            if enemy.is_boss or enemy.flying or enemy.hidden:
+                continue
+            pos = enemy.pos
+            x, y, touched = resolve(pos.x, pos.y, enemy.radius)
+            if touched:
+                # a little sideways nudge so the horde slides around a rock instead of sticking to it
+                away = Vector2(x - pos.x, y - pos.y)
+                slide = Vector2(-away.y, away.x) * 0.35
+                enemy.displace(away + slide)
+
+    def _update_terrain(self, dt):
+        arena = self._arena
+        player = self._player
+        kind = arena.terrain_at(player.pos.x, player.pos.y)
+        if kind == "lava":
+            player.hurt_over_time(LAVA_DPS * dt)
+            self._lava_fx -= dt
+            if self._lava_fx <= 0:
+                self._lava_fx = 0.2
+                self._events.push("lava_burn", player.pos, color=(255, 120, 40))
+        elif kind == "swamp":
+            player.apply_slow(0.15, 0.3)
+        self._terrain_timer -= dt
+        if self._terrain_timer > 0:
+            return
+        self._terrain_timer = 0.25
+        burn_dps = 3.0 + self._time / 60.0
+        for enemy in self._enemies:
+            if enemy.is_boss or enemy.flying or enemy.hidden:
+                continue
+            pos = enemy.pos
+            kind = arena.terrain_at(pos.x, pos.y)
+            if kind == "lava":
+                enemy.apply_status(Burning(1.5, burn_dps))
+            elif kind == "swamp":
+                enemy.apply_status(Wet(1.5))
+                enemy.apply_status(Slowed(0.6, 0.35))
+            elif kind == "frost":
+                enemy.apply_status(Slowed(0.8, 0.45))
+
+    def _update_pois(self, dt):
+        for poi in self._pois:
+            poi.update(dt, self)
+        self._pois = [p for p in self._pois if not p.finished]
+        if (self._time >= self._next_chest and self.boss is None
+                and not any(p.kind == "chest" for p in self._pois)):
+            pos = self._arena.random_free_point(self._rng, around=self._player.pos,
+                                                min_dist=900, max_dist=1700, margin=60)
+            self._pois.append(Chest(pos))
+            self._director.spawn_guards(self, pos, min(12, 5 + int(self._time / 45)))
+            self._next_chest = self._time + 99999      # the next one comes after this one is opened
+            self._events.push("chest_spawn", pos, color=(255, 200, 80), text="A treasure chest appeared!")
+
+    def chest_opened(self):
+        self._next_chest = self._time + 70.0
 
     def _flush_spawns(self):
         if self._spawn_queue:
@@ -288,7 +403,7 @@ class World:
         pos = Vector2(pos)
         found = []
         for enemy in self._grid.query(pos, radius):
-            if enemy.alive:
+            if enemy.alive and enemy.targetable:
                 reach = radius + enemy.radius
                 if (enemy.pos - pos).length_squared() < reach * reach:
                     found.append(enemy)
@@ -298,7 +413,7 @@ class World:
         pos = Vector2(pos)
         best, best_dist = None, max_range * max_range
         for enemy in self._grid.query(pos, max_range):
-            if enemy.alive:
+            if enemy.alive and enemy.targetable:
                 dist = (enemy.pos - pos).length_squared()
                 if dist < best_dist:
                     best, best_dist = enemy, dist
@@ -370,18 +485,32 @@ class World:
         multiplier = 1.0
         if allow_reactions and not is_dot:
             multiplier = self._reactions.process(self, enemy, element, amount)
-        dealt = enemy.take_damage(amount * multiplier)
+        affinity = enemy.element_multiplier(element)
+        dealt = enemy.take_damage(amount * multiplier * affinity)
         if knock_dir is not None and knock_force:
             enemy.knockback(Vector2(knock_dir), knock_force)
         self._damage_by_element[element] = self._damage_by_element.get(element, 0.0) + dealt
         self._events.push("hit", enemy.pos, color=ELEMENT_COLORS.get(element, (255, 255, 255)),
-                          value=dealt, big=multiplier > 1.01, text="dot" if is_dot else "")
+                          value=dealt, big=multiplier > 1.01,
+                          text="dot" if is_dot else ("weak" if affinity > 1 else "resist" if affinity < 1 else ""))
         if not enemy.alive:
             self._on_enemy_killed(enemy)
         return dealt
 
+    def hurt_player(self, amount, pos):
+        """Damage from enemy hazards (explosions, lightning strikes, fire patches)."""
+        if self._player.take_damage(amount):
+            self._events.push("player_hurt", self._player.pos, value=amount)
+            return True
+        return False
+
     def _on_enemy_killed(self, enemy):
         self._kills += 1
+        self._combo += 1
+        self._combo_timer = COMBO_WINDOW
+        self._best_combo = max(self._best_combo, self._combo)
+        if self._combo in STREAKS:
+            self._events.push("streak", self._player.pos, value=self._combo, color=(255, 220, 110))
         enemy.on_death(self)
         self._events.push("death", enemy.pos, color=enemy.color, value=enemy.radius,
                           big=enemy.is_boss or enemy.is_elite)
@@ -464,11 +593,26 @@ class World:
     def consume_level_up(self):
         self._pending_levels = max(0, self._pending_levels - 1)
 
-    def grant_reward_choice(self):
-        self._pending_rewards += 1
+    def grant_reward_choice(self, min_rank=2):
+        self._reward_ranks.append(min_rank)
 
     def consume_reward(self):
-        self._pending_rewards = max(0, self._pending_rewards - 1)
+        if self._reward_ranks:
+            self._reward_ranks.pop(0)
+
+    def power_nova(self, big=False):
+        """Shockwave after picking an upgrade: pushes the horde back and erases bullets."""
+        pos = self._player.pos
+        radius = 330 if big else 240
+        for enemy in self.enemies_in_radius(pos, radius):
+            direction = enemy.pos - pos
+            if direction.length_squared() < 1:
+                direction = Vector2(1, 0)
+            enemy.knockback(direction, 130 if enemy.is_boss else 560)
+        for bullet in self._enemy_bullets:
+            if (bullet.pos - pos).length_squared() < radius * radius:
+                bullet.kill()
+        self._events.push("nova", pos, color=(255, 230, 130), value=radius, big=big)
 
     def magnetize_all_gems(self):
         for pickup in self._pickups:
@@ -476,6 +620,8 @@ class World:
                 pickup.magnetize()
 
     def register_reaction(self, reaction, enemy):
+        if not self._reaction_counts:
+            self._events.push("first_reaction", enemy.pos, color=reaction.color, text=reaction.reaction_id)
         self._reaction_counts[reaction.reaction_id] = self._reaction_counts.get(reaction.reaction_id, 0) + 1
         self._events.push("reaction", enemy.pos, color=reaction.color, text=reaction.name)
         if reaction.reaction_id not in self._known_reactions:
@@ -486,18 +632,16 @@ class World:
 
     def register_fusion(self, recipe):
         self._run_fusions.append(recipe.fusion_id)
-        self._events.push("fusion_unlocked", self._player.pos, color=recipe.color, text=recipe.name, big=True)
+        # no text on screen: the fusion is shown with a big visual effect (the id is the icon to draw)
+        self._events.push("fusion_unlocked", self._player.pos, color=recipe.color, text=recipe.fusion_id, big=True)
         if recipe.fusion_id not in self._known_fusions:
             self._known_fusions.add(recipe.fusion_id)
             self._new_discoveries.append(("fusion", recipe.fusion_id))
-            self._events.push("discovery", self._player.pos, color=recipe.color,
-                              text=f"Fusion discovered: {recipe.name}")
 
     def check_fusion_hint(self):
         recipes = eligible_recipes(self._player)
         if recipes:
-            self._events.push("text", self._player.pos, color=(255, 230, 140),
-                              text="New fusion possible!")
+            self._events.push("fusion_ready", self._player.pos, color=recipes[0].color)
 
     def drain_discoveries(self):
         found, self._new_discoveries = self._new_discoveries, []
@@ -515,4 +659,5 @@ class World:
             "reactions": dict(self._reaction_counts),
             "bosses": self._bosses_defeated,
             "damage": dict(self._damage_by_element),
+            "combo": self._best_combo,
         }

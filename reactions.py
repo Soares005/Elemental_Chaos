@@ -128,6 +128,26 @@ class Melt(Reaction):
 ALL_REACTIONS = (Conduction(), Wildfire(), Shatter(), FlashFreeze(), SteamBurst(), Overload(), Melt())
 REACTIONS_BY_ID = {r.reaction_id: r for r in ALL_REACTIONS}
 
+# Which element puts each status on an enemy (so we know who reacts with whom).
+STATUS_SOURCE = {"wet": WATER, "burning": FIRE, "frozen": ICE}
+
+
+def reactions_between(element_a, element_b):
+    """Reactions that happen when the two elements are used together."""
+    pair = {element_a, element_b}
+    return [r for r in ALL_REACTIONS if pair == {STATUS_SOURCE[r.status], r.trigger_element}]
+
+
+def reaction_partners(element_id):
+    """Elements that react with `element_id`, e.g. Fire -> Water, Wind, Lightning, Ice."""
+    partners = []
+    for reaction in ALL_REACTIONS:
+        source = STATUS_SOURCE[reaction.status]
+        for a, b in ((source, reaction.trigger_element), (reaction.trigger_element, source)):
+            if a == element_id and b not in partners:
+                partners.append(b)
+    return partners
+
 
 class ReactionSystem:
     def __init__(self, reactions=ALL_REACTIONS):

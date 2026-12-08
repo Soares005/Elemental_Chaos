@@ -68,7 +68,10 @@ class Projectile(ABC):
             self._alive = False
 
     def can_hit(self, enemy):
-        return self._alive and id(enemy) not in self._hit_ids
+        return self._alive and enemy.targetable and id(enemy) not in self._hit_ids
+
+    def kill(self):
+        self._alive = False
 
     def hit(self, enemy, world):
         """Called by the world on collision. Handles piercing bookkeeping."""
