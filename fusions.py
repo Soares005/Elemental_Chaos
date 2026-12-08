@@ -118,7 +118,7 @@ class Fusion(ABC):
         elif stat == "area":
             self._area_mult += 0.15 * power
         elif stat == "count":
-            self._bonus_count += 1 if power < 3 else 2
+            self._bonus_count += 1 if power < 2.5 else 2
         else:
             raise ValueError(f"Unknown fusion stat: {stat!r}")
         self._level = min(MAX_FUSION_LEVEL, self._level + 1)
@@ -130,7 +130,8 @@ class Fusion(ABC):
             if self.activate(world, player):
                 self._last_cooldown = self.cooldown(player)
                 self._timer = self._last_cooldown
-                world.events.push("fusion_cast", player.pos, color=self.color, text=self.name)
+                # visual only: the effects director draws a rune circle in the fusion colour
+                world.events.push("fusion_cast", player.pos, color=self.color, text=self.fusion_id)
             else:
                 self._timer = 0.2
 

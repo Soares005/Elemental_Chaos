@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from settings import RARITY_TABLE, RARITY_ORDER, ELEMENT_COLORS, ELEMENT_IDS, ACCENT
 from elements import ELEMENT_CLASSES, element_display_name
 from fusions import eligible_recipes
+from reactions import reaction_partners, reactions_between
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,15 @@ class Upgrade(ABC):
         """(kind, key) pair the UI uses to draw an icon."""
         return ("stat", "damage")
 
+    @property
+    def tag(self):
+        """Optional ribbon shown on the card (e.g. 'REACTS WITH FIRE'). Empty = none."""
+        return ""
+
+    def preview(self, player):
+        """Short 'before -> after' text so the player sees how much stronger this makes them."""
+        return ""
+
     @abstractmethod
     def title(self):
         ...
@@ -67,14 +77,14 @@ class Upgrade(ABC):
 # --------------------------------------------------------------------------
 STAT_INFO = {
     # stat: (title, base amount, description template, colour)
-    "damage": ("Elemental Power", 0.20, "+{pct}% damage for everything", (255, 120, 120)),
-    "move_speed": ("Swift Feet", 0.15, "+{pct}% movement speed", (140, 255, 180)),
-    "attack_speed": ("Quick Casting", 0.15, "+{pct}% attack speed", (255, 230, 120)),
-    "projectile_size": ("Amplify", 0.20, "+{pct}% projectile and area size", (200, 160, 255)),
+    "damage": ("Elemental Power", 0.16, "+{pct}% damage for everything", (255, 120, 120)),
+    "move_speed": ("Swift Feet", 0.12, "+{pct}% movement speed", (140, 255, 180)),
+    "attack_speed": ("Quick Casting", 0.12, "+{pct}% attack speed", (255, 230, 120)),
+    "projectile_size": ("Amplify", 0.16, "+{pct}% projectile and area size", (200, 160, 255)),
     "extra_projectiles": ("Multicast", 1, "+{num} projectile for every element", (255, 180, 90)),
-    "pickup_radius": ("Crystal Magnet", 0.20, "+{pct}% XP collection radius", (90, 200, 255)),
-    "max_hp": ("Vitality", 25, "+{num} maximum health", (255, 90, 120)),
-    "regen": ("Regeneration", 0.6, "Regenerate {dec} HP per second", (120, 255, 150)),
+    "pickup_radius": ("Crystal Magnet", 0.16, "+{pct}% XP collection radius", (90, 200, 255)),
+    "max_hp": ("Vitality", 20, "+{num} maximum health", (255, 90, 120)),
+    "regen": ("Regeneration", 0.5, "Regenerate {dec} HP per second", (120, 255, 150)),
 }
 
 
@@ -86,7 +96,7 @@ class StatUpgrade(Upgrade):
     def _amount(self):
         base = STAT_INFO[self._stat][1]
         if self._stat == "extra_projectiles":
-            return 2 if self._rarity.power >= 3 else 1
+            return 2 if self._rarity.power >= 2.5 else 1
         if self._stat == "max_hp":
             return int(base * self._rarity.power)
         return base * self._rarity.power
@@ -110,6 +120,25 @@ class StatUpgrade(Upgrade):
     def apply(self, player, world):
         player.improve_stat(self._stat, self._amount())
 
+    def preview(self, player):
+        stats, amount = player.stats, self._amount()
+        if self._stat == "damage":
+            return f"Damage  x{stats.damage_mult:.2f}  ->  x{stats.damage_mult + amount:.2f}"
+        if self._stat == "move_speed":
+            new = min(stats.move_speed + 215 * amount, 430)
+            return f"Speed  {stats.move_speed:.0f}  ->  {new:.0f}"
+        if self._stat == "attack_speed":
+            return f"Attack speed  x{stats.attack_speed:.2f}  ->  x{min(3.0, stats.attack_speed + amount):.2f}"
+        if self._stat == "projectile_size":
+            return f"Size  x{stats.projectile_size:.2f}  ->  x{stats.projectile_size + amount:.2f}"
+        if self._stat == "extra_projectiles":
+            return f"Extra projectiles  +{stats.extra_projectiles}  ->  +{stats.extra_projectiles + int(amount)}"
+        if self._stat == "pickup_radius":
+            return f"Pickup radius  {stats.pickup_radius:.0f}  ->  {stats.pickup_radius + 90 * amount:.0f}"
+        if self._stat == "max_hp":
+            return f"Max HP  {stats.max_hp:.0f}  ->  {stats.max_hp + amount:.0f}"
+        return f"Regen  {stats.regen:.1f}/s  ->  {stats.regen + amount:.1f}/s"
+
 
 # --------------------------------------------------------------------------
 # Element upgrades
@@ -120,6 +149,20 @@ class NewElementUpgrade(Upgrade):
     def __init__(self, element_id, rarity):
         super().__init__(f"new:{element_id}", rarity)
         self._element_id = element_id
+        self._partner_of = None      # the element it reacts with (set by the pool for the first picks)
+
+    @property
+    def element_id(self):
+        return self._element_id
+
+    def mark_reaction_with(self, other_element_id):
+        self._partner_of = other_element_id
+
+    @property
+    def tag(self):
+        if self._partner_of:
+            return f"REACTS WITH {element_display_name(self._partner_of).upper()}"
+        return ""
 
     def _start_level(self):
         return (1, 1, 2, 3)[self._rarity.rank]
@@ -139,7 +182,11 @@ class NewElementUpgrade(Upgrade):
         cls = ELEMENT_CLASSES[self._element_id]
         level = self._start_level()
         extra = f" Starts at level {level}." if level > 1 else ""
-        return f"New element: {cls.attack_name}. {cls.effect_text}{extra}"
+        reaction = ""
+        if self._partner_of:
+            names = ", ".join(r.name for r in reactions_between(self._partner_of, self._element_id))
+            reaction = f" Reaction with your {element_display_name(self._partner_of)}: {names}!"
+        return f"New element: {cls.attack_name}. {cls.effect_text}{extra}{reaction}"
 
     def apply(self, player, world):
         player.add_element(self._element_id, self._start_level())
@@ -172,6 +219,12 @@ class ElementLevelUpgrade(Upgrade):
         if self._rarity.rank == 1:
             text += " Bonus: +10% damage."
         return text
+
+    def preview(self, player):
+        element = player.get_element(self._element_id)
+        if element is None:
+            return ""
+        return f"Level  {element.level}  ->  {min(8, element.level + self._levels())}"
 
     def apply(self, player, world):
         element = player.get_element(self._element_id)
@@ -273,7 +326,7 @@ class FusionStatUpgrade(Upgrade):
     def description(self):
         power = self._rarity.power
         pct = {"damage": 30 * power, "cooldown": min(50, 10 * power), "area": 15 * power}.get(self._stat, 0)
-        num = 2 if power >= 3 else 1
+        num = 2 if power >= 2.5 else 1
         return FUSION_STAT_TEXT[self._stat][1].format(pct=int(pct), num=num, label=self._label) + "."
 
     def apply(self, player, world):
@@ -357,8 +410,13 @@ class UpgradePool:
                 options.append((6, lambda r, f=fusion, s=stat: FusionStatUpgrade(f, s, r)))
         return options
 
-    def roll(self, player, count=3, min_rank=0):
-        """Pick `count` different upgrades, weighted, each with a random rarity."""
+    def roll(self, player, count=3, min_rank=0, ensure_reaction=False):
+        """Pick `count` different upgrades, weighted, each with a random rarity.
+
+        ensure_reaction=True (used for the first level-ups): while the player only has one
+        element, at least one card is a new element that REACTS with it. That way the
+        signature mechanic of the game shows up in the first minute.
+        """
         options = self.candidates(player)
         chosen = []
         used_ids = set()
@@ -378,4 +436,24 @@ class UpgradePool:
                 chosen.append(upgrade)
         while len(chosen) < count:
             chosen.append(HealUpgrade(self.roll_rarity(min_rank)))
+        if ensure_reaction and len(player.elements) == 1:
+            self._ensure_reaction_card(player, chosen, min_rank)
         return chosen
+
+    def _ensure_reaction_card(self, player, chosen, min_rank):
+        start = player.elements[0].element_id
+        partners = [e for e in reaction_partners(start) if not player.has_element(e)]
+        if not partners:
+            return
+        has_partner_card = False
+        for card in chosen:
+            if isinstance(card, NewElementUpgrade) and card.element_id in partners:
+                card.mark_reaction_with(start)
+                has_partner_card = True
+        if has_partner_card:
+            return
+        card = NewElementUpgrade(self._rng.choice(partners), self.roll_rarity(min_rank))
+        card.mark_reaction_with(start)
+        # replace a plain stat card if possible, so we never remove an element or fusion card
+        slots = [i for i, c in enumerate(chosen) if c.category == "basic"] or list(range(len(chosen)))
+        chosen[self._rng.choice(slots)] = card

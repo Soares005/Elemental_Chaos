@@ -79,7 +79,7 @@ class Element(ABC):
 
     # -- combat numbers --------------------------------------------------------
     def damage(self, player):
-        return self.base_damage * (1 + 0.2 * (self._level - 1)) * player.stats.damage_mult
+        return self.base_damage * (1 + 0.16 * (self._level - 1)) * player.stats.damage_mult
 
     def cooldown(self, player):
         return self.base_cooldown * (0.95 ** (self._level - 1)) / player.stats.attack_speed
@@ -134,7 +134,7 @@ class FireElement(Element):
             world.spawn_projectile(Fireball(player.pos, direction * 380, dmg, 9 * size,
                                             burn_dps=dmg * 0.3, burn_time=3.0,
                                             blast_radius=42 * size))
-        world.events.push("sound", player.pos, text="fire")
+        world.events.push("sound", player.pos, text="fire", color=self.color)
         return True
 
 
@@ -159,7 +159,7 @@ class WaterElement(Element):
         for direction in spread_directions(aim, count, 12 * (count - 1)):
             world.spawn_projectile(WaterBolt(player.pos, direction * 440, dmg, 8 * size,
                                              wet_time=wet_time, pierce=2 + self._level // 4))
-        world.events.push("sound", player.pos, text="water")
+        world.events.push("sound", player.pos, text="water", color=self.color)
         return True
 
 
@@ -209,7 +209,7 @@ class LightningElement(Element):
                                   self.chains + player.stats.extra_projectiles, 150,
                                   on_hit=on_hit)
         if fired:
-            world.events.push("sound", player.pos, text="zap")
+            world.events.push("sound", player.pos, text="zap", color=self.color)
         return fired
 
 
@@ -234,7 +234,7 @@ class IceElement(Element):
             world.spawn_projectile(IceShard(player.pos, direction * 480, dmg, 6 * size,
                                             slow=slow, slow_time=1.8 * self._special,
                                             freeze_time=1.0 + 0.1 * self._level))
-        world.events.push("sound", player.pos, text="ice")
+        world.events.push("sound", player.pos, text="ice", color=self.color)
         return True
 
 
@@ -258,7 +258,7 @@ class EarthElement(Element):
             world.spawn_projectile(Rock(player.pos, direction * 330, dmg, 14 * size,
                                         knockback=280 * self._special,
                                         pierce=2 + self._level // 3))
-        world.events.push("sound", player.pos, text="rock")
+        world.events.push("sound", player.pos, text="rock", color=self.color)
         return True
 
 
@@ -285,7 +285,7 @@ class WindElement(Element):
         for direction in directions:
             world.spawn_projectile(WindBlade(player.pos, direction * speed, dmg, 11 * size,
                                              pierce=3 + self._level // 2))
-        world.events.push("sound", player.pos, text="wind")
+        world.events.push("sound", player.pos, text="wind", color=self.color)
         return True
 
 
