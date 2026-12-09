@@ -203,8 +203,12 @@ class Arena:
     def terrain_at(self, x, y):
         """Terrain kind under a point ('lava', 'swamp', 'frost') or None."""
         for patch in self._patch_grid.get((int(x // LOOKUP_CELL), int(y // LOOKUP_CELL)), ()):
-            dx, dy = x - patch.pos.x, y - patch.pos.y
+            pos = patch.pos
+            dx, dy = x - pos.x, y - pos.y
             if dx * dx + dy * dy < patch.radius * patch.radius:
+                return patch.kind
+            if any((x - pos.x - bx) ** 2 + (y - pos.y - by) ** 2 < radius * radius
+                   for bx, by, radius in patch.blobs):
                 return patch.kind
         return None
 
@@ -272,7 +276,8 @@ class Arena:
                                radius * rng.uniform(0.45, 0.7)) for _ in range(6))
                 patch = TerrainPatch(pos, radius * 0.92, kind, blobs, rng.randrange(1 << 30))
                 self._patches.append(patch)
-                self._register(self._patch_grid, patch, patch.radius)
+                blob_extent = max(math.hypot(dx, dy) + blob_radius for dx, dy, blob_radius in blobs)
+                self._register(self._patch_grid, patch, max(patch.radius, blob_extent))
                 placed += 1
 
     def _try_obstacle(self, rng, pos, kind_hint=None):

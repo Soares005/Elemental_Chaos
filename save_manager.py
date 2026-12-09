@@ -9,6 +9,7 @@ Bad files are renamed to save_data.corrupt.json and replaced by defaults,
 and every value read from disk is validated before it is used.
 """
 import json
+import math
 import os
 import time
 
@@ -79,7 +80,15 @@ class RunRecord:
         fusions = data.get("fusions", [])
         if not isinstance(fusions, list):
             fusions = []
-        return cls(data["name"], data["time"], data["kills"], data["level"],
+        try:
+            time_survived = float(data["time"])
+            kills = int(data["kills"])
+            level = int(data["level"])
+        except OverflowError as error:
+            raise ValueError("record contains an out-of-range number") from error
+        if not math.isfinite(time_survived):
+            raise ValueError("record time must be finite")
+        return cls(data["name"], time_survived, kills, level,
                    [str(f) for f in fusions], str(data.get("date", "")) or None)
 
 

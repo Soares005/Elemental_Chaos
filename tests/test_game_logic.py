@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pygame.math import Vector2  # noqa: E402
 
+from arena import Arena, LOOKUP_CELL  # noqa: E402
 from settings import ELEMENT_IDS, MAX_ELEMENT_LEVEL  # noqa: E402
 from status import Burning, Slowed, Wet, StatusSet  # noqa: E402
 from enemies import BasicEnemy, BossEnemy, TankEnemy  # noqa: E402
@@ -174,6 +175,40 @@ class UpgradeTests(unittest.TestCase):
         self.assertGreaterEqual(len(world.player.elements), 1)
 
 
+class ArenaTests(unittest.TestCase):
+    def test_terrain_blob_edges_are_recognized(self):
+        arena = Arena(58)
+        for kind in ("lava", "swamp", "frost"):
+            found = False
+            for patch in arena.patches:
+                if patch.kind != kind:
+                    continue
+                pos = patch.pos
+                min_x = int((pos.x - patch.radius) // LOOKUP_CELL)
+                max_x = int((pos.x + patch.radius) // LOOKUP_CELL)
+                min_y = int((pos.y - patch.radius) // LOOKUP_CELL)
+                max_y = int((pos.y + patch.radius) // LOOKUP_CELL)
+                for dx, dy, radius in patch.blobs:
+                    offset = Vector2(dx, dy)
+                    if not offset.length_squared():
+                        continue
+                    for fraction in (0.8, 0.95, 0.99):
+                        point = pos + offset.normalize() * (offset.length() + radius * fraction)
+                        if (point - pos).length() <= patch.radius:
+                            continue
+                        cell_x, cell_y = int(point.x // LOOKUP_CELL), int(point.y // LOOKUP_CELL)
+                        if min_x <= cell_x <= max_x and min_y <= cell_y <= max_y:
+                            continue
+                        self.assertEqual(arena.terrain_at(point.x, point.y), kind)
+                        found = True
+                        break
+                    if found:
+                        break
+                if found:
+                    break
+            self.assertTrue(found, f"No indexed edge point found for {kind}")
+
+
 class SaveTests(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -216,6 +251,19 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(len(save.records), 1)
         self.assertEqual(save.settings.volume, 0.6)
         self.assertTrue(save.settings.screen_shake)
+
+    def test_non_finite_record_values_are_skipped(self):
+        data = {"records": [
+            {"name": "Infinite time", "time": float("inf"), "kills": 1, "level": 1},
+            {"name": "NaN time", "time": float("nan"), "kills": 1, "level": 1},
+            {"name": "Infinite kills", "time": 1, "kills": float("inf"), "level": 1},
+            {"name": "Valid", "time": 10, "kills": 5, "level": 1},
+        ]}
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump(data, file)
+        save = SaveManager(self.path)
+        self.assertTrue(save.load())
+        self.assertEqual([record.name for record in save.records], ["Valid"])
 
     def test_clean_name(self):
         self.assertEqual(clean_name("  <Ana>!!  "), "Ana")
