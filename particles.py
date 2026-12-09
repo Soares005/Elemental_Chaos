@@ -8,11 +8,17 @@ import random
 
 import pygame
 
-from gfx import blit_glow, jagged_line, scale_color
-from settings import ELEMENT_COLORS, ICE, EARTH, WHITE, SCREEN_W
+from gfx import blit_glow, jagged_line, scale_color, lerp_color, regular_polygon
+from reactions import REACTIONS_BY_ID
+from settings import ELEMENT_COLORS, ICE, EARTH, WHITE, SCREEN_W, SCREEN_H
+from ui import draw_fusion_icon
+
+STREAK_NAMES = {10: "NICE!", 25: "RAMPAGE!", 50: "UNSTOPPABLE!", 100: "GODLIKE!",
+                200: "ELEMENTAL CHAOS!", 400: "LEGENDARY!"}
+HITSTOP_SCALE = 0.04          # the world runs at 4% speed during a hit-stop
 
 MAX_PARTICLES = 1400
-MAX_NUMBERS = 70
+MAX_NUMBERS = 16
 
 
 class Particle:
@@ -128,10 +134,24 @@ class EffectsDirector:
         self._flash_color = WHITE
         self._hurt = 0.0
         self._number_cache = {}
+        self._hitstop = 0.0
+        self._sigils = []          # rune circles on the ground: [x, y, colour, life, max_life]
+        self._reveal = None        # big fusion icon in the middle of the screen: [id, colour, left, total]
+        self._time = 0.0
+        self._low_hp = 0.0         # 0..1, how close to death (for the red pulse)
+        self._border_cache = {}
 
     @property
     def hurt_overlay(self):
         return self._hurt
+
+    @property
+    def time_scale(self):
+        """Game speed factor: almost zero for a few frames on big moments (hit-stop)."""
+        return HITSTOP_SCALE if self._hitstop > 0 else 1.0
+
+    def hitstop(self, seconds):
+        self._hitstop = max(self._hitstop, seconds)
 
     # ------------------------------------------------------------------
     # Event handling
@@ -143,59 +163,85 @@ class EffectsDirector:
             x, y = event.pos
             if kind == "hit":
                 if event.text != "dot":
-                    self.particles.emit(event.pos, event.color, count=3, speed=140, life=0.25, size=2.5)
                     play("hit", 0.5, 0.045)
-                self._damage_number(x, y, event.value, event.color, event.big, event.text == "dot")
+                self._damage_number(x, y, event.value, event.color, event.big, event.text == "dot", event.text)
             elif kind == "impact":
-                self.particles.emit(event.pos, event.color, count=2, speed=90, life=0.2, size=2)
+                pass
             elif kind == "death":
-                count = 26 if event.big else 9
-                self.particles.emit(event.pos, event.color, count=count, speed=200 if event.big else 150,
-                                    life=0.55, size=4 if event.big else 3, glow=event.big)
+                count = 14 if event.big else 3
+                self.particles.emit(event.pos, event.color, count=count, speed=170 if event.big else 110,
+                                    life=0.4, size=3.5 if event.big else 2.5)
                 if event.big:
-                    self._rings.append(Ring(x, y, event.value * 3, event.color, 0.5, 6))
-                    camera.shake(5)
-                play("death", 0.5, 0.06)
+                    self._rings.append(Ring(x, y, event.value * 3, event.color, 0.5, 5))
+                    camera.shake(4)
+                play("death", 0.4, 0.08)
             elif kind == "explosion":
                 radius = event.value
-                self._rings.append(Ring(x, y, radius, event.color, 0.35, 5))
-                self.particles.emit(event.pos, event.color, count=int(8 + radius / 8), speed=radius * 3,
-                                    life=0.45, size=4, glow=radius > 70)
+                self._rings.append(Ring(x, y, radius, event.color, 0.3, 3))
+                self.particles.emit(event.pos, event.color, count=int(3 + radius / 24), speed=radius * 2.5,
+                                    life=0.35, size=3)
                 play("explosion", 0.45 if radius > 70 else 0.25, 0.08)
             elif kind == "reaction":
-                self._float_text(x, y - 22, event.text.upper() + "!", event.color, 18, life=0.9, rise=40)
-                self._rings.append(Ring(x, y, 46, event.color, 0.3, 3))
+                self._rings.append(Ring(x, y, 40, event.color, 0.25, 2))
                 play("reaction", 0.6, 0.12)
+            elif kind == "first_reaction":
+                reaction = REACTIONS_BY_ID.get(event.text)
+                if reaction is not None:
+                    self.show_banner(reaction.name.upper() + "!", reaction.description, reaction.color, 2.6)
+                self.hitstop(0.1)
+                self._rings.append(Ring(x, y, 110, event.color, 0.5, 5))
+                self.particles.emit(event.pos, event.color, count=14, speed=240, life=0.6, size=3.5)
+                play("unlock", 0.8, 0.3)
+            elif kind == "beam":
+                self._arcs.append(LightningArc(list(event.points), event.color, 0.3, 2))
+            elif kind == "heal_pulse" or kind == "lava_burn":
+                pass
             elif kind == "lightning":
                 width = 3 if event.big else 2
                 pts = jagged_line(event.points, self._rng, jitter=12 if event.big else 8)
                 self._arcs.append(LightningArc(pts, event.color, 0.22 if event.big else 0.16, width))
-                for px, py in event.points[1:]:
-                    self.particles.emit((px, py), event.color, count=3, speed=120, life=0.25, size=2)
                 play("thunder" if event.big else "zap", 0.5, 0.09)
             elif kind == "freeze":
-                self.particles.emit(event.pos, ELEMENT_COLORS[ICE], count=7, speed=110, life=0.45, size=3)
+                self.particles.emit(event.pos, ELEMENT_COLORS[ICE], count=3, speed=100, life=0.35, size=2.5)
                 play("freeze", 0.4, 0.12)
             elif kind == "wildfire":
                 self._rings.append(Ring(x, y, event.value, event.color, 0.4, 3))
-                self.particles.emit(event.pos, event.color, count=16, speed=260, life=0.5, size=3, glow=True)
+                self.particles.emit(event.pos, event.color, count=5, speed=220, life=0.4, size=3)
             elif kind == "dust":
-                self.particles.emit(event.pos, ELEMENT_COLORS[EARTH], count=5, speed=100, life=0.4, size=3)
+                self.particles.emit(event.pos, ELEMENT_COLORS[EARTH], count=2, speed=90, life=0.3, size=3)
             elif kind == "spike":
-                self.particles.emit(event.pos, (210, 245, 255), count=4, speed=90, life=0.35, size=2.5,
+                self.particles.emit(event.pos, (210, 245, 255), count=2, speed=90, life=0.3, size=2.5,
                                     direction=-math.pi / 2, spread=1.2)
             elif kind == "shake":
                 camera.shake(event.value)
             elif kind == "level_up":
-                self._rings.append(Ring(x, y, 120, event.color, 0.6, 6))
-                self.particles.emit(event.pos, event.color, count=30, speed=260, life=0.7, size=3, glow=True)
+                self._rings.append(Ring(x, y, 110, event.color, 0.5, 4))
                 play("level_up", 0.8, 0.3)
+            elif kind == "nova":
+                self._rings.append(Ring(x, y, event.value, event.color, 0.45, 5))
+                camera.shake(3 if event.big else 2)
+                play("explosion", 0.5, 0.2)
+            elif kind == "upgrade":
+                pass
+            elif kind == "streak":
+                play("reaction", 0.4, 0.3)          # the combo counter in the HUD is enough
+            elif kind == "shrine":
+                self._float_text(x, y - 60, event.text, event.color, 24, life=1.6, rise=30)
+                self._rings.append(Ring(x, y, 220, event.color, 0.6, 5))
+                self.particles.emit(event.pos, event.color, count=20, speed=260, life=0.8, size=3.5)
+                play("unlock", 0.9, 0.5)
+            elif kind == "chest_spawn":
+                play("reaction", 0.6, 0.5)           # the arrow on the screen edge shows where it is
+            elif kind == "chest_open":
+                self._rings.append(Ring(x, y, 160, event.color, 0.5, 5))
+                self.particles.emit(event.pos, event.color, count=18, speed=260, life=0.8, size=3.5,
+                                    direction=-math.pi / 2, spread=2.6)
+                play("unlock", 0.8, 0.4)
             elif kind == "pickup":
                 play("pickup", 0.35, 0.03)
             elif kind == "heal":
-                self.particles.emit(event.pos, (120, 255, 150), count=14, speed=120, life=0.6, size=3,
+                self.particles.emit(event.pos, (120, 255, 150), count=6, speed=100, life=0.5, size=3,
                                     gravity=-80)
-                self._float_text(x, y - 24, f"+{int(event.value)}", (120, 255, 150), 18)
                 play("heal", 0.6)
             elif kind == "core":
                 self._rings.append(Ring(x, y, 220, event.color, 0.8, 8))
@@ -204,11 +250,11 @@ class EffectsDirector:
                 camera.shake(8)
                 play("unlock", 0.9, 0.5)
             elif kind == "text":
-                self._float_text(x, y - 40, event.text, event.color, 24, life=1.4, rise=30)
+                self._float_text(x, y - 40, event.text, event.color, 22, life=1.4, rise=30)
             elif kind == "player_hurt":
                 self._hurt = 0.35
                 camera.shake(4)
-                self.particles.emit(event.pos, (255, 80, 90), count=8, speed=160, life=0.35, size=3)
+                self.particles.emit(event.pos, (255, 80, 90), count=4, speed=140, life=0.3, size=3)
                 play("hurt", 0.7, 0.15)
             elif kind == "player_death":
                 self.particles.emit(event.pos, (255, 255, 255), count=80, speed=380, life=1.2, size=4, glow=True)
@@ -225,18 +271,36 @@ class EffectsDirector:
             elif kind == "boss_defeated":
                 self.show_banner("BOSS DEFEATED", event.text, (255, 210, 90), 2.6)
                 self._flash, self._flash_color = 0.35, (255, 240, 200)
+                self.hitstop(0.22)
                 camera.shake(14)
             elif kind == "fusion_cast":
-                play("fusion", 0.35, 0.2)
+                # a rune circle burns on the ground and two shock rings expand: you SEE the fusion fire
+                self._sigils.append([x, y, event.color, 1.0, 1.0])
+                self._rings.append(Ring(x, y, 170, event.color, 0.5, 6))
+                self.particles.emit(event.pos, event.color, count=8, speed=300, life=0.5, size=3.5)
+                play("fusion", 0.45, 0.2)
             elif kind == "fusion_unlocked":
-                self.show_banner("FUSION UNLOCKED", event.text, event.color, 2.4)
+                # no text: the icon of the fusion grows in the middle of the screen with rays and shock rings
+                self._reveal = [event.text, event.color, 2.4, 2.4]
+                self._sigils.append([x, y, event.color, 1.6, 1.6])
                 self._flash, self._flash_color = 0.3, event.color
-                self._rings.append(Ring(x, y, 260, event.color, 0.7, 8))
-                self.particles.emit(event.pos, event.color, count=50, speed=340, life=0.8, size=4, glow=True)
+                for k, radius in enumerate((200, 340)):
+                    self._rings.append(Ring(x, y, radius, event.color, 0.6 + 0.2 * k, 7 - 2 * k))
+                self.particles.emit(event.pos, event.color, count=36, speed=380, life=0.9, size=4, glow=True)
+                self.hitstop(0.15)
+                camera.shake(6)
                 play("unlock", 1.0, 0.5)
+            elif kind == "fusion_ready":
+                # something can be fused: a golden-coloured spiral of sparks around the player
+                self._rings.append(Ring(x, y, 80, event.color, 0.8, 4))
+                for k in range(8):
+                    angle = k * math.tau / 8
+                    self.particles.emit((x + math.cos(angle) * 40, y + math.sin(angle) * 40), event.color,
+                                        count=1, speed=120, life=0.9, size=4, glow=True,
+                                        direction=angle + math.pi / 2, spread=0.3)
+                play("reaction", 0.5, 0.3)
             elif kind == "discovery":
-                self._toasts.append([event.text, event.color, 3.5])
-                play("unlock", 0.6, 0.6)
+                play("unlock", 0.4, 0.6)       # shown in the summary at the end, not during the fight
             elif kind == "sound":
                 play(event.text, 0.35, 0.08)
 
@@ -254,13 +318,19 @@ class EffectsDirector:
                 self._number_cache.clear()
         return surface
 
-    def _damage_number(self, x, y, value, color, big, dot):
+    def _damage_number(self, x, y, value, color, big, dot, tag=""):
         if not self._settings.damage_numbers or value < 0.5:
             return
-        if len(self._texts) >= MAX_NUMBERS and not big:
+        if not (big or tag == "weak"):           # plain hits would drown the screen in numbers
+            return
+        if len(self._texts) >= MAX_NUMBERS:
             return
         if dot:
             color, size = scale_color(color, 0.8), 13
+        elif tag == "weak":                      # hit its weakness: golden and bigger
+            size, color = 22, (255, 215, 90)
+        elif tag == "resist":                    # resisted: small and grey
+            size, color = 12, (150, 150, 165)
         else:
             size = 22 if big else 16
             color = (255, 255, 255) if big else color
@@ -282,14 +352,41 @@ class EffectsDirector:
         for enemy in world.enemies:
             if not camera_rect.collidepoint(enemy.pos):
                 continue
-            if enemy.has_status("burning") and rng.random() < 0.18:
+            if enemy.has_status("burning") and rng.random() < 0.05:
                 self.particles.emit(enemy.pos, (255, 140, 40), count=1, speed=40, life=0.45, size=3,
                                     direction=-math.pi / 2, spread=1.0, gravity=-60)
-            if enemy.has_status("electrified") and rng.random() < 0.08:
+            if enemy.has_status("electrified") and rng.random() < 0.025:
                 self.particles.emit(enemy.pos, (255, 240, 120), count=2, speed=150, life=0.15, size=2)
 
     # ------------------------------------------------------------------
+    def emit_player_effects(self, world):
+        """Constant visual feedback of how strong the player is: trail and fusion sparks."""
+        player = world.player
+        rng = self._rng
+        pos = player.pos
+        elements = player.elements
+        if player.moving and elements and rng.random() < 0.2:
+            element = elements[rng.randrange(len(elements))]
+            self.particles.emit(pos, element.color, count=1, speed=25, life=0.3, size=2.5)
+        for fusion in player.fusions:
+            if rng.random() < 0.06:
+                angle = rng.random() * math.tau
+                spot = (pos.x + math.cos(angle) * 48, pos.y + math.sin(angle) * 48)
+                self.particles.emit(spot, fusion.color, count=1, speed=60, life=0.7, size=3.5, glow=True,
+                                    direction=angle, spread=1.0)
+        self._low_hp = max(0.0, 1.0 - (player.hp / player.stats.max_hp) / 0.3)
+
     def update(self, dt):
+        self._time += dt
+        if self._hitstop > 0:
+            self._hitstop = max(0.0, self._hitstop - dt)
+        for sigil in self._sigils:
+            sigil[3] -= dt
+        self._sigils = [g for g in self._sigils if g[3] > 0]
+        if self._reveal is not None:
+            self._reveal[2] -= dt
+            if self._reveal[2] <= 0:
+                self._reveal = None
         self.particles.update(dt)
         for text in self._texts:
             text.life -= dt
@@ -329,6 +426,8 @@ class EffectsDirector:
                 pygame.draw.lines(surface, scale_color(arc.color, 0.6 + 0.4 * t), False, pts, arc.width + 2)
                 pygame.draw.lines(surface, (255, 255, 255), False, pts, max(1, arc.width - 1))
                 blit_glow(surface, pts[-1], 18, scale_color(arc.color, t))
+        for gx, gy, color, life, max_life in self._sigils:
+            self._draw_sigil(surface, gx - ox, gy - oy, color, life / max_life)
         self.particles.draw(surface, camera)
         for text in self._texts:
             t = text.life / text.max_life
@@ -338,13 +437,55 @@ class EffectsDirector:
                 surf.set_alpha(int(255 * t / 0.3))
             surface.blit(surf, (int(text.x - ox - surf.get_width() / 2), int(text.y - oy)))
 
+    def _border(self, size, color, thickness):
+        """A full-screen red frame, drawn once and faded with set_alpha (cheap every frame)."""
+        key = (size, color, thickness)
+        overlay = self._border_cache.get(key)
+        if overlay is None:
+            overlay = pygame.Surface(size, pygame.SRCALPHA)
+            pygame.draw.rect(overlay, (*color, 255), overlay.get_rect(), thickness, border_radius=10)
+            self._border_cache[key] = overlay
+        return overlay
+
+    def _draw_sigil(self, surface, x, y, color, ratio):
+        """Rotating rune circle burned on the ground when a fusion fires."""
+        t = 1.0 - ratio
+        radius = 70 + 90 * min(1.0, t * 3)
+        fade = min(1.0, ratio * 2.2)
+        blit_glow(surface, (x, y), radius * 1.4, scale_color(color, 0.5 * fade))
+        for r2, width in ((radius, 3), (radius * 0.72, 2)):
+            pygame.draw.circle(surface, scale_color(color, fade), (int(x), int(y)), int(r2), width)
+        for k in range(6):
+            angle = t * 5 + k * math.tau / 6
+            pygame.draw.line(surface, scale_color(color, fade), (x + math.cos(angle) * radius * 0.72, y + math.sin(angle) * radius * 0.72),
+                             (x + math.cos(angle + 2.1) * radius * 0.72, y + math.sin(angle + 2.1) * radius * 0.72), 2)
+        pygame.draw.polygon(surface, scale_color(lerp_color(color, WHITE, 0.4), fade),
+                            regular_polygon((x, y), radius * 0.4, 6, -t * 4), 2)
+
     def draw_screen_effects(self, surface):
         """Full-screen overlays: hurt vignette, flashes, banners, toasts."""
         width, height = surface.get_size()
+        if self._low_hp > 0:                       # pulsing red border when close to dying
+            pulse = 0.5 + 0.5 * math.sin(self._time * 7)
+            overlay = self._border((width, height), (200, 20, 40), 38)
+            overlay.set_alpha(int(110 * self._low_hp * pulse))
+            surface.blit(overlay, (0, 0))
+        if self._reveal is not None:
+            fusion_id, color, remaining, total = self._reveal
+            t = 1.0 - remaining / total
+            grow = min(1.0, t * 5)
+            fade = min(1.0, remaining * 2.5)
+            cx, cy = width / 2, 250
+            blit_glow(surface, (cx, cy), 260 * grow * fade + 10, scale_color(color, 0.7 * fade))
+            for k in range(14):
+                angle = k * math.tau / 14 + t * 1.2
+                length = (150 + 70 * math.sin(t * 6 + k)) * grow * fade
+                pygame.draw.line(surface, scale_color(color, fade), (cx + math.cos(angle) * 70, cy + math.sin(angle) * 70),
+                                 (cx + math.cos(angle) * (70 + length), cy + math.sin(angle) * (70 + length)), 3)
+            draw_fusion_icon(surface, fusion_id, (cx, cy), 74 * grow * (0.4 + 0.6 * fade) + 2)
         if self._hurt > 0:
-            overlay = pygame.Surface((width, height), pygame.SRCALPHA)
-            alpha = int(120 * self._hurt / 0.35)
-            pygame.draw.rect(overlay, (255, 30, 50, alpha), overlay.get_rect(), 26, border_radius=8)
+            overlay = self._border((width, height), (255, 30, 50), 26)
+            overlay.set_alpha(int(150 * self._hurt / 0.35))
             surface.blit(overlay, (0, 0))
         if self._flash > 0:
             overlay = pygame.Surface((width, height))
@@ -366,7 +507,7 @@ class EffectsDirector:
         for i, (text, color, remaining) in enumerate(self._toasts):
             label = self._fonts.get(20, bold=True).render(text, True, color)
             box = pygame.Rect(0, 0, label.get_width() + 36, 40)
-            box.topright = (SCREEN_W - 16, 70 + i * 48)
+            box.topright = (SCREEN_W - 16, 350 + i * 48)
             panel = pygame.Surface(box.size, pygame.SRCALPHA)
             panel.fill((14, 14, 30, 220))
             pygame.draw.rect(panel, color, panel.get_rect(), 2, border_radius=8)

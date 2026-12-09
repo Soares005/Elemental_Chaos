@@ -7,6 +7,7 @@ from gfx import blit_glow, scale_color, regular_polygon
 from settings import (WHITE, GREY, PANEL, PANEL_LIGHT, ACCENT, HP_RED, XP_BLUE, GOLD,
                       ELEMENT_COLORS, SCREEN_W, SCREEN_H, FIRE, WATER, LIGHTNING, ICE, EARTH, WIND)
 from fusions import FUSIONS_BY_ID
+from settings import ARENA_SIZE
 
 
 class Fonts:
@@ -27,11 +28,27 @@ class Fonts:
         return font
 
 
+_text_cache = {}
+
+
+def _render(font, text, color):
+    """Rendering text is slow, and the HUD draws the same strings every frame: cache them."""
+    key = (id(font), text, tuple(color))
+    image = _text_cache.get(key)
+    if image is None:
+        if len(_text_cache) > 700:
+            _text_cache.clear()
+        image = font.render(text, True, color)
+        _text_cache[key] = image
+    return image
+
+
 def draw_text(surface, text, font, color, pos, anchor="topleft", shadow=True):
-    image = font.render(str(text), True, color)
+    text = str(text)
+    image = _render(font, text, color)
     rect = image.get_rect(**{anchor: (int(pos[0]), int(pos[1]))})
     if shadow:
-        surface.blit(font.render(str(text), True, (8, 8, 16)), rect.move(2, 2))
+        surface.blit(_render(font, text, (8, 8, 16)), rect.move(2, 2))
     surface.blit(image, rect)
     return rect
 
@@ -81,7 +98,8 @@ def dim_screen(surface, alpha=150):
 
 def draw_bar(surface, rect, ratio, color, back=(30, 30, 50), border=True, radius=6):
     ratio = max(0.0, min(1.0, ratio))
-    pygame.draw.rect(surface, back, rect, border_radius=radius)
+    if back is not None:
+        pygame.draw.rect(surface, back, rect, border_radius=radius)
     if ratio > 0:
         fill = rect.copy()
         fill.width = max(radius * 2, int(rect.width * ratio))
@@ -395,22 +413,46 @@ def draw_cooldown_ring(surface, center, radius, ratio, color):
     pygame.draw.arc(surface, color, rect, start, end, 3)
 
 
+COMBO_TIERS = ((100, (255, 80, 200)), (50, (255, 90, 90)), (25, (255, 170, 70)), (0, (255, 225, 120)))
+# title and effect lines shown in the tooltip of each temporary buff (square at the bottom right)
+BUFF_INFO = {
+    "surge": ("Elemental Surge", ("+30% damage", "+20% attack speed"), "Blessing from a shrine"),
+}
+MINI = 130                      # minimap size in pixels
+
+
 class HUD:
     def __init__(self, fonts):
         self._fonts = fonts
+        self._ghost = None              # delayed "damage taken" part of the health bar
+        self._last_ticks = pygame.time.get_ticks()
+        self._minimap = None
+        self._minimap_arena = None
+        self._combo_pop = 0.0
+        self._last_combo = 0
 
-    def draw(self, surface, world, fps=None):
+    # ------------------------------------------------------------------
+    def draw(self, surface, world, fps=None, camera=None):
         fonts = self._fonts
         player = world.player
+        now = pygame.time.get_ticks()
+        dt = min(0.1, (now - self._last_ticks) / 1000.0)
+        self._last_ticks = now
         # XP bar across the very top
         xp_rect = pygame.Rect(0, 0, SCREEN_W, 12)
         draw_bar(surface, xp_rect, player.xp / max(1, player.xp_to_next), XP_BLUE, (14, 20, 40), border=False, radius=0)
-        # health + level panel
+        # health + level panel (with a white "ghost" that shows the damage you just took)
         panel = pygame.Rect(14, 22, 330, 64)
         draw_panel(surface, panel, alpha=200)
         draw_text(surface, f"LV {player.level}", fonts.get(26, bold=True), GOLD, (panel.left + 14, panel.top + 8))
         hp_rect = pygame.Rect(panel.left + 90, panel.top + 14, 222, 18)
-        draw_bar(surface, hp_rect, player.hp / player.stats.max_hp, HP_RED)
+        ratio = player.hp / player.stats.max_hp
+        if self._ghost is None or ratio >= self._ghost:
+            self._ghost = ratio
+        else:
+            self._ghost = max(ratio, self._ghost - 0.35 * dt)
+        draw_bar(surface, hp_rect, self._ghost, (255, 235, 235))
+        draw_bar(surface, hp_rect, ratio, HP_RED if ratio > 0.3 else (255, 40, 60), back=None)
         draw_text(surface, f"{int(math.ceil(player.hp))} / {int(player.stats.max_hp)}", fonts.get(14, bold=True),
                   WHITE, hp_rect.center, "center")
         draw_text(surface, f"XP {player.xp}/{player.xp_to_next}", fonts.get(14), (170, 200, 230),
@@ -419,8 +461,11 @@ class HUD:
         draw_text(surface, format_time(world.time), fonts.get(40, bold=True), WHITE, (SCREEN_W / 2, 16), "midtop")
         kills = draw_text(surface, f"{world.kills} kills", fonts.get(18), (210, 210, 225),
                           (SCREEN_W - 20, 24), "topright")
+        bottom = kills.bottom + 2
         if fps is not None:
-            draw_text(surface, f"{fps:.0f} FPS", fonts.get(14), GREY, (SCREEN_W - 20, kills.bottom + 2), "topright")
+            fps_rect = draw_text(surface, f"{fps:.0f} FPS", fonts.get(14), GREY, (SCREEN_W - 20, bottom), "topright")
+            bottom = fps_rect.bottom + 2
+        self._draw_combo(surface, world, dt, bottom)
         boss = world.boss
         if boss is not None:
             self._boss_bar(surface, boss)
@@ -431,6 +476,83 @@ class HUD:
                           (SCREEN_W / 2, 62), "midtop")
         self._elements_panel(surface, player)
         self._fusions_panel(surface, player)
+        self._buffs(surface, player)
+        self._draw_minimap(surface, world)
+        if camera is not None:
+            self._draw_markers(surface, world, camera)
+
+    # ------------------------------------------------------------------
+    def _draw_combo(self, surface, world, dt, top):
+        combo = world.combo
+        if combo > self._last_combo:
+            self._combo_pop = 0.22
+        self._last_combo = combo
+        self._combo_pop = max(0.0, self._combo_pop - dt)
+        if combo < 10:
+            return
+        color = next(c for threshold, c in COMBO_TIERS if combo >= threshold)
+        size = 26 + min(10, combo // 20) + int(self._combo_pop * 40)
+        text = draw_text(surface, f"x{combo}", self._fonts.get(size, bold=True), color, (SCREEN_W - 20, top + 4), "topright")
+        bar = pygame.Rect(0, 0, 70, 4)
+        bar.topright = (SCREEN_W - 20, text.bottom + 2)
+        draw_bar(surface, bar, world.combo_ratio, color, (30, 30, 50), border=False, radius=2)
+
+    def _buffs(self, surface, player):
+        """Active buffs are small squares above the fusions panel; hover one to read what it does."""
+        buffs = player.buffs
+        if not buffs:
+            return
+        size, gap = 46, 8
+        mouse = pygame.mouse.get_pos()
+        top = SCREEN_H - 84 - 12 - size
+        right = SCREEN_W - 14
+        hovered = None
+        for i, (name, ratio, color) in enumerate(buffs):
+            rect = pygame.Rect(right - (i + 1) * size - i * gap, top, size, size)
+            draw_panel(surface, rect, alpha=225, border=color, radius=8, width=2)
+            blit_glow(surface, rect.center, size * 0.9, scale_color(color, 0.35))
+            self._draw_buff_icon(surface, name, rect.center, color)
+            # the dark veil grows from the top as the time runs out
+            veil = pygame.Surface((size - 4, int((size - 4) * (1 - ratio))), pygame.SRCALPHA)
+            veil.fill((6, 6, 14, 170))
+            surface.blit(veil, (rect.left + 2, rect.top + 2))
+            seconds = player.buff_remaining(name)
+            draw_text(surface, f"{seconds:.0f}s", self._fonts.get(13, bold=True), WHITE,
+                      (rect.centerx, rect.bottom - 4), "midbottom")
+            if rect.collidepoint(mouse):
+                hovered = (name, rect, color, seconds)
+        if hovered is not None:
+            self._draw_buff_tooltip(surface, *hovered)
+
+    @staticmethod
+    def _draw_buff_icon(surface, name, center, color):
+        x, y = center
+        points = []
+        for k in range(10):                    # a star: the "surge" of power
+            radius = 12 if k % 2 == 0 else 5
+            angle = -math.pi / 2 + k * math.pi / 5
+            points.append((x + math.cos(angle) * radius, y - 3 + math.sin(angle) * radius))
+        pygame.draw.polygon(surface, color, points)
+        pygame.draw.polygon(surface, WHITE, points, 1)
+
+    def _draw_buff_tooltip(self, surface, name, anchor, color, seconds):
+        title, lines, source = BUFF_INFO.get(name, (name.title(), (), ""))
+        fonts = self._fonts
+        rows = [(title, fonts.get(17, bold=True), color)]
+        rows += [(line, fonts.get(15), (200, 255, 210)) for line in lines]
+        rows.append((f"{seconds:.0f}s remaining", fonts.get(14), WHITE))
+        if source:
+            rows.append((source, fonts.get(13), GREY))
+        width = max(font.size(text)[0] for text, font, _ in rows) + 28
+        height = sum(font.get_linesize() + 2 for _, font, _ in rows) + 18
+        box = pygame.Rect(0, 0, width, height)
+        box.bottomright = (anchor.right, anchor.top - 8)
+        box.clamp_ip(surface.get_rect())
+        draw_panel(surface, box, (18, 18, 34), color, alpha=245, radius=10)
+        y = box.top + 9
+        for text, font, text_color in rows:
+            draw_text(surface, text, font, text_color, (box.left + 14, y), shadow=False)
+            y += font.get_linesize() + 2
 
     def _boss_bar(self, surface, boss):
         rect = pygame.Rect(0, 0, 560, 18)
@@ -466,9 +588,85 @@ class HUD:
             cx = panel.left + 16 + size // 2 + i * (size + 10)
             cy = panel.top + 30
             ready = fusion.cooldown_ratio
+            if ready < 0.2:                       # flashes when the fusion has just fired
+                blit_glow(surface, (cx, cy), 46, scale_color(fusion.color, 1.0 - ready * 4))
             draw_fusion_icon(surface, fusion.fusion_id, (cx, cy), 18)
             draw_cooldown_ring(surface, (cx, cy), 24, ready, fusion.color)
             draw_text(surface, f"{fusion.level}", self._fonts.get(13, bold=True), WHITE, (cx, cy + 27), "midtop")
+
+    # ------------------------------------------------------------------
+    def _build_minimap(self, arena):
+        surface = pygame.Surface((MINI, MINI))
+        step = ARENA_SIZE / MINI
+        for px in range(MINI):
+            for py in range(MINI):
+                biome = arena.biome_at((px * step + step / 2, py * step + step / 2))
+                surface.set_at((px, py), scale_color(biome.accent, 0.38))
+        terrain_color = {"lava": (255, 100, 30), "swamp": (40, 120, 90), "frost": (200, 235, 255)}
+        for patch in arena.patches:
+            pygame.draw.circle(surface, terrain_color[patch.kind], (int(patch.pos.x / step), int(patch.pos.y / step)),
+                               max(2, int(patch.radius / step)))
+        self._minimap, self._minimap_arena = surface, arena
+
+    def _draw_minimap(self, surface, world):
+        arena = world.arena
+        if self._minimap_arena is not arena:
+            self._build_minimap(arena)
+        rect = pygame.Rect(SCREEN_W - 20 - MINI, 130, MINI, MINI)
+        scale = MINI / ARENA_SIZE
+        surface.blit(self._minimap, rect.topleft)
+        pygame.draw.rect(surface, (120, 120, 160), rect, 2)
+        for poi in world.pois:
+            if not poi.active:
+                continue
+            px, py = rect.left + poi.pos.x * scale, rect.top + poi.pos.y * scale
+            if poi.kind == "shrine":
+                pygame.draw.polygon(surface, poi.marker_color, [(px, py - 5), (px + 4, py), (px, py + 5), (px - 4, py)])
+                pygame.draw.polygon(surface, WHITE, [(px, py - 5), (px + 4, py), (px, py + 5), (px - 4, py)], 1)
+            else:
+                pygame.draw.rect(surface, poi.marker_color, (px - 4, py - 4, 8, 8))
+                pygame.draw.rect(surface, WHITE, (px - 4, py - 4, 8, 8), 1)
+        boss = world.boss
+        if boss is not None:
+            pygame.draw.circle(surface, (255, 60, 90), (int(rect.left + boss.pos.x * scale), int(rect.top + boss.pos.y * scale)), 5)
+        ppos = world.player.pos
+        pygame.draw.circle(surface, WHITE, (int(rect.left + ppos.x * scale), int(rect.top + ppos.y * scale)), 3)
+        view = pygame.Rect(0, 0, SCREEN_W * scale, SCREEN_H * scale)
+        view.center = (rect.left + ppos.x * scale, rect.top + ppos.y * scale)
+        pygame.draw.rect(surface, (255, 255, 255), view, 1)
+        biome = arena.biome_at(ppos)
+        draw_text(surface, biome.name, self._fonts.get(14, bold=True), biome.accent, (rect.centerx, rect.bottom + 3),
+                  "midtop")
+
+    def _draw_markers(self, surface, world, camera):
+        """Arrows at the screen edge pointing to shrines, chests and the boss."""
+        ox, oy = camera.offset
+        center = pygame.Vector2(SCREEN_W / 2, SCREEN_H / 2)
+        ppos = world.player.pos
+        targets = []
+        shrines = sorted((p for p in world.pois if p.kind == "shrine" and p.active),
+                         key=lambda p: (p.pos - ppos).length_squared())[:1]
+        targets += [(p.pos, p.marker_color, "shrine") for p in shrines]
+        targets += [(p.pos, p.marker_color, "chest") for p in world.pois if p.kind == "chest" and p.active]
+        if world.boss is not None:
+            targets.append((world.boss.pos, (255, 70, 100), "boss"))
+        for pos, color, kind in targets:
+            screen = pygame.Vector2(pos.x - ox, pos.y - oy)
+            if 30 < screen.x < SCREEN_W - 30 and 30 < screen.y < SCREEN_H - 30:
+                continue
+            delta = screen - center
+            scale = min((SCREEN_W / 2 - 46) / max(1.0, abs(delta.x)), (SCREEN_H / 2 - 46) / max(1.0, abs(delta.y)))
+            point = center + delta * scale
+            point.y = min(max(point.y, 100), SCREEN_H - 100)           # stay clear of the HUD panels
+            if point.x > SCREEN_W - 190 and point.y < 300:             # ... and of the minimap
+                point.y = 300
+            direction = delta.normalize()
+            side = pygame.Vector2(-direction.y, direction.x)
+            tip = point + direction * 16
+            pts = [tip, point - direction * 8 + side * 11, point - direction * 8 - side * 11]
+            blit_glow(surface, point, 30, scale_color(color, 0.6))
+            pygame.draw.polygon(surface, color, pts)
+            pygame.draw.polygon(surface, WHITE, pts, 1)
 
 
 # --------------------------------------------------------------------------
@@ -477,7 +675,7 @@ class HUD:
 CATEGORY_LABEL = {"basic": "STAT", "element": "ELEMENT", "fusion": "FUSION"}
 
 
-def draw_upgrade_card(surface, fonts, rect, upgrade, hovered, index, t):
+def draw_upgrade_card(surface, fonts, rect, upgrade, hovered, index, t, player=None):
     rarity = upgrade.rarity
     lift = -10 if hovered else 0
     rect = rect.move(0, lift)
@@ -499,5 +697,17 @@ def draw_upgrade_card(surface, fonts, rect, upgrade, hovered, index, t):
     y = draw_wrapped(surface, upgrade.title(), fonts.get(22, bold=True), WHITE, title_rect, anchor_center=True)
     desc_rect = pygame.Rect(rect.left + 20, y + 10, rect.width - 40, 150)
     draw_wrapped(surface, upgrade.description(), fonts.get(17), (205, 205, 220), desc_rect, anchor_center=True)
+    preview = upgrade.preview(player) if player is not None else ""
+    if preview:
+        draw_text(surface, preview, fonts.get(16, bold=True), (150, 255, 190), (rect.centerx, rect.bottom - 62), "midtop")
     draw_text(surface, f"[{index + 1}]", fonts.get(18, bold=True), GREY, (rect.centerx, rect.bottom - 30), "midtop")
+    if upgrade.tag:                            # e.g. "REACTS WITH FIRE": a ribbon over the top border
+        label = fonts.get(16, bold=True).render(upgrade.tag, True, (30, 20, 0))
+        ribbon = pygame.Rect(0, 0, label.get_width() + 28, 26)
+        ribbon.center = (rect.centerx, rect.top + 2)
+        pulse = 0.75 + 0.25 * math.sin(t * 6)
+        blit_glow(surface, ribbon.center, ribbon.width * 0.8, scale_color(GOLD, 0.5 * pulse))
+        pygame.draw.rect(surface, GOLD, ribbon, border_radius=13)
+        pygame.draw.rect(surface, WHITE, ribbon, 2, border_radius=13)
+        surface.blit(label, label.get_rect(center=ribbon.center))
     return rect

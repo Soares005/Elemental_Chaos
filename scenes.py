@@ -240,6 +240,8 @@ class PlayScene(Scene):
         self._death_timer = None
         self._new_discoveries = []
         self._last_dt = 0.0
+        self._current_biome = None
+        self._visited_biomes = set()
         save.count_run()
         save.save()
 
@@ -256,11 +258,15 @@ class PlayScene(Scene):
         return self._starting_element
 
     def apply_upgrade(self, upgrade, is_reward):
-        upgrade.apply(self._world.player, self._world)
+        world = self._world
+        upgrade.apply(world.player, world)
         if is_reward:
-            self._world.consume_reward()
+            world.consume_reward()
         else:
-            self._world.consume_level_up()
+            world.consume_level_up()
+        # feedback: the card bursts in its own colour and a shockwave pushes the horde back
+        world.events.push("upgrade", world.player.pos, color=upgrade.color)
+        world.power_nova(big=is_reward)
 
     def on_resume(self):
         # settings may have changed in the pause menu
@@ -285,10 +291,12 @@ class PlayScene(Scene):
     def update(self, dt):
         world = self._world
         if self._death_timer is None:
-            world.update(dt, self._read_movement())
+            # time_scale is almost 0 for a few frames on big moments (hit-stop)
+            world.update(dt * self._effects.time_scale, self._read_movement())
         else:
             self._death_timer -= dt
         self._effects.handle_events(world.events.drain(), self._camera)
+        self._check_biome(world)
         found = world.drain_discoveries()
         if found:
             for kind, item_id in found:
@@ -298,6 +306,7 @@ class PlayScene(Scene):
         self._camera.follow(world.player.pos, dt)
         self._camera.update(dt)
         self._effects.emit_status_particles(world, self._camera.view_rect)
+        self._effects.emit_player_effects(world)
         self._effects.update(dt)
         self._last_dt = dt
 
@@ -312,11 +321,21 @@ class PlayScene(Scene):
         elif world.pending_level_ups:
             self._game.push(LevelUpScene(self._game, self, is_reward=False))
 
+    def _check_biome(self, world):
+        """Announce a biome the first time the player enters it."""
+        biome = world.arena.biome_at(world.player.pos)
+        if biome.biome_id == self._current_biome:
+            return
+        self._current_biome = biome.biome_id
+        if biome.biome_id not in self._visited_biomes:
+            self._visited_biomes.add(biome.biome_id)
+            pass          # the minimap names the biome; no banner covering the screen
+
     def draw(self, surface):
         self._renderer.draw(surface, self._world, self._camera, self._effects, self._last_dt)
         self._last_dt = 0.0
         fps = self._game.fps if self._game.settings.show_fps else None
-        self._hud.draw(surface, self._world, fps)
+        self._hud.draw(surface, self._world, fps, self._camera)
         self._effects.draw_screen_effects(surface)
 
 
@@ -329,7 +348,11 @@ class LevelUpScene(Scene):
         self._play = play_scene
         self._reward = is_reward
         world = play_scene.world
-        self._choices = play_scene.pool.roll(world.player, 3, min_rank=2 if is_reward else 0)
+        # the first level-ups always offer an element that REACTS with your starting one
+        early = (not is_reward) and len(world.player.elements) == 1 and world.player.level <= 4
+        self._choices = play_scene.pool.roll(world.player, 3,
+                                             min_rank=world.next_reward_rank if is_reward else 0,
+                                             ensure_reaction=early)
         self._index = 0
         self._time = 0.0
         self._rects = []
@@ -385,7 +408,8 @@ class LevelUpScene(Scene):
         draw_text(surface, subtitle, fonts.get(22), (220, 220, 235), (SCREEN_W / 2, 132), "midtop")
         for i, (upgrade, rect) in enumerate(zip(self._choices, self._rects)):
             slide = int((1 - appear) * (80 + i * 40))
-            draw_upgrade_card(surface, fonts, rect.move(0, slide), upgrade, i == self._index, i, self._time)
+            draw_upgrade_card(surface, fonts, rect.move(0, slide), upgrade, i == self._index, i, self._time,
+                              self._play.world.player)
         self._draw_build(surface)
         hint = "1 / 2 / 3, arrows + Enter, or click a card"
         draw_text(surface, hint, fonts.get(16), GREY, (SCREEN_W / 2, SCREEN_H - 34), "midtop")
